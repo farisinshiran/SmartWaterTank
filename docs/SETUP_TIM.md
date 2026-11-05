@@ -190,7 +190,7 @@ Set-Location C:\src\SmartWaterTank\android
 
 AAB tersebut tidak mencakup ABI lain. Jika NDK/CMake gagal pada host ARM64, lakukan release build di laptop Fajri.
 
-**Penting:** konfigurasi `release` di `android/app/build.gradle` saat ini masih menandatangani dengan debug keystore. Hasilnya hanya untuk pengujian internal; sebelum distribusi ke Play Store, tim harus mengonfigurasi keystore dan signing release yang resmi.
+**Penting:** signing `release` sudah dikonfigurasi dengan keystore rilis (`android/keystore.properties` → `android/app/release.keystore`, SHA-256 `59b1aa143c0072b1ef133e28311e73d66b16048a65b4a11b0b84adfbbf9a1a7c`). File `keystore.properties` dan `*.keystore` diabaikan Git, sehingga setiap mesin/anggota tim harus menyalin keduanya secara manual sebelum menjalankan release build. Semua APK pembaruan harus memakai key yang sama.
 
 ### 3. Membuat JavaScript bundle secara terpisah
 

@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Animated,
   Easing,
+  Platform,
   SafeAreaView,
   ScrollView,
   StatusBar,
@@ -17,7 +18,9 @@ import type { TelemetryLog } from './src/domain/models/Telemetry';
 import { observeAuthState, signOut } from './src/data/services/AuthService';
 import type { AuthUser } from './src/data/services/AuthTypes';
 import { AuthScreen } from './src/view/components/AuthScreen';
+import { AdminMessagingPanel } from './src/view/components/AdminMessagingPanel';
 import { NotificationCenter } from './src/view/components/NotificationCenter';
+import { NotificationContext } from './src/view/components/NotificationContext';
 import { DemoControlPanel } from './src/view/components/DemoControlPanel';
 
 /* ---------------------------------- DATA ---------------------------------- */
@@ -169,6 +172,37 @@ function HistoryChart({ theme, logs }: { theme: Theme; logs: TelemetryLog[] }) {
   );
 }
 
+function TelemetryHistory({ theme, logs }: { theme: Theme; logs: TelemetryLog[] }) {
+  return (
+    <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+      <View style={styles.cardHeaderRow}>
+        <Text style={[styles.cardTitle, { color: theme.cardTitle }]}>Riwayat telemetry</Text>
+        <Text style={{ color: theme.muted, fontSize: 12 }}>{logs.length} data terbaru</Text>
+      </View>
+      {logs.length === 0 ? (
+        <Text style={{ color: theme.muted }}>Belum ada riwayat telemetry.</Text>
+      ) : logs.map((log) => {
+        const level = log.sensor90Percent
+          ? 90
+          : log.sensor20Percent
+            ? 20
+            : log.legacySensor50Percent
+              ? 50
+              : 10;
+        return (
+          <View key={log.id} style={styles.historyRow}>
+            <Text style={{ color: theme.muted, fontSize: 12 }}>
+              {new Date(log.timestamp).toLocaleString('id-ID')}
+            </Text>
+            <Text style={{ color: theme.text, fontSize: 13 }}>Level {level}%</Text>
+            <Text style={{ color: theme.text, fontSize: 13 }}>Pompa {log.pumpStatusRead}</Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
 function TankCard({
   theme,
   waterLevel,
@@ -307,7 +341,9 @@ function ThemeToggle({ isDark, onToggle }: { isDark: boolean; onToggle: () => vo
 
 /* ------------------------------- HALAMAN UTAMA ------------------------------ */
 function DashboardApp() {
+  const { isManager, notifications } = React.useContext(NotificationContext);
   const [isDark, setIsDark] = useState(false);
+  const [webTab, setWebTab] = useState<'dashboard' | 'history'>('dashboard');
   const { logs, isLoading, error } = useTelemetry();
   const [now, setNow] = useState(Date.now());
   const theme = isDark ? darkTheme : lightTheme;
@@ -359,12 +395,34 @@ function DashboardApp() {
             </View>
           </View>
 
+          {Platform.OS === 'web' && (
+            <View style={styles.webTabs}>
+              {(['dashboard', 'history'] as const).map((tab) => (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: webTab === tab }}
+                  key={tab}
+                  onPress={() => setWebTab(tab)}
+                  style={[styles.webTab, webTab === tab && { backgroundColor: theme.header }]}
+                >
+                  <Text style={{ color: webTab === tab ? '#FFFFFF' : theme.text, fontWeight: '600' }}>
+                    {tab === 'dashboard' ? 'Dashboard' : 'Riwayat'}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          )}
+
           {error && (
             <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.danger }]}>
               <Text style={{ color: theme.danger, fontSize: 13 }}>{error}</Text>
             </View>
           )}
 
+          {Platform.OS === 'web' && webTab === 'history' ? (
+            <TelemetryHistory theme={theme} logs={logs} />
+          ) : (
+            <>
           {/* Kartu metrik */}
           <View style={styles.metricGrid}>
             <MetricCard
@@ -409,6 +467,11 @@ function DashboardApp() {
               />
             </View>
           </View>
+            </>
+          )}
+          {Platform.OS === 'web' && isManager && (
+            <AdminMessagingPanel notifications={notifications} />
+          )}
         </View>
       </ScrollView>
     </SafeAreaView>
@@ -449,6 +512,9 @@ const styles = StyleSheet.create({
   wrapper: { width: '100%', maxWidth: 1100, alignSelf: 'center', gap: 12 },
 
   statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 },
+  webTabs: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  webTab: { borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 9, paddingHorizontal: 14, paddingVertical: 8 },
+  historyRow: { borderTopWidth: 1, borderColor: '#E5E7EB', paddingVertical: 10, gap: 4 },
   chip: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 },
 
   metricGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },

@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Platform,
   Switch,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
 import {
+  confirmTankFull,
+  getInitialOpenedNotification,
   listenForForegroundPush,
+  listenForNotificationOpen,
   listenForTokenRefresh,
   registerForPushNotifications,
   sendTestNotification,
@@ -21,6 +26,8 @@ import {
 } from '../../data/services/NotificationService';
 import type { AuthUser } from '../../data/services/AuthTypes';
 import { FIRESTORE_CONFIG } from '../../data/services/firestoreTypes';
+import { useTelemetry } from '../../logic/hooks/useTelemetry';
+import { NotificationContext } from './NotificationContext';
 
 interface NotificationCenterProps {
   user: AuthUser;
@@ -53,6 +60,7 @@ export const NotificationCenter = ({
   children,
 }: NotificationCenterProps) => {
   const [membership, setMembership] = useState<boolean | null>(null);
+  const [isManager, setIsManager] = useState(false);
   const [membershipError, setMembershipError] = useState<string | null>(null);
   const [settings, setSettings] = useState<AlarmSettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -60,6 +68,13 @@ export const NotificationCenter = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmingFull, setConfirmingFull] = useState(false);
+  const { logs: recentTelemetry } = useTelemetry(8);
+  const latestTelemetry = recentTelemetry[0];
+  const telemetryOnline = Boolean(
+    latestTelemetry && Date.now() - latestTelemetry.timestamp < 2 * 60 * 1000,
+  );
+  const levelIs90 = latestTelemetry?.sensor90Percent === true;
 
   useEffect(() => {
     setMembership(null);
@@ -67,7 +82,10 @@ export const NotificationCenter = ({
     return subscribeToMembership(
       user.uid,
       tankId,
-      setMembership,
+      (isMember, manager) => {
+        setMembership(isMember);
+        setIsManager(manager);
+      },
       (error) => setMembershipError(error.message),
     );
   }, [user.uid]);
@@ -87,13 +105,23 @@ export const NotificationCenter = ({
     );
     const unsubscribeForeground = listenForForegroundPush((title, body) => {
       setNotice(`${title}: ${body}`);
+      if (Platform.OS !== 'web') Alert.alert(title, body);
+    });
+    const unsubscribeOpened = listenForNotificationOpen((title, body) => {
+      setNotice(`${title}: ${body}`);
     });
     const unsubscribeToken = listenForTokenRefresh(user.uid);
+    void getInitialOpenedNotification()
+      .then((opened) => {
+        if (opened) setNotice(`${opened.title}: ${opened.body}`);
+      })
+      .catch((error: unknown) => setActionError(errorMessage(error)));
 
     return () => {
       unsubscribeSettings();
       unsubscribeNotifications();
       unsubscribeForeground();
+      unsubscribeOpened();
       unsubscribeToken();
     };
   }, [membership, user.uid]);
@@ -170,7 +198,7 @@ export const NotificationCenter = ({
 
   return (
     <View style={{ flex: 1, backgroundColor: '#F3F4F6' }}>
-      <View style={{ backgroundColor: '#EFF6FF', paddingHorizontal: 16, paddingVertical: 12 }}>
+        <View style={{ backgroundColor: '#EFF6FF', paddingHorizontal: 16, paddingVertical: 12 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
           <View style={{ flex: 1, paddingRight: 12 }}>
             <Text style={{ color: '#1E3A8A', fontWeight: '700' }}>Aturan alarm toren</Text>
@@ -217,9 +245,9 @@ export const NotificationCenter = ({
         {actionError && <Text accessibilityRole="alert" style={{ color: '#B91C1C', fontSize: 12, marginTop: 8 }}>{actionError}</Text>}
         {notice && <Text style={{ color: '#166534', fontSize: 12, marginTop: 8 }}>{notice}</Text>}
         {busy && <ActivityIndicator size="small" color="#0369A1" style={{ marginTop: 6, alignSelf: 'flex-start' }} />}
-      </View>
+        </View>
 
-      <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: 8, backgroundColor: '#FFFFFF' }}>
+        <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: 8, backgroundColor: '#FFFFFF' }}>
         <Text style={{ color: '#111827', fontSize: 15, fontWeight: '700', marginBottom: 6 }}>
           Notifikasi terbaru
         </Text>
@@ -249,8 +277,72 @@ export const NotificationCenter = ({
               )}
             </View>
           ))}
-      </View>
-      {children}
+        </View>
+        {Platform.OS !== 'web' && !isManager && (
+        <View style={{ paddingHorizontal: 16, paddingVertical: 8, backgroundColor: '#FFFFFF' }}>
+          {levelIs90 && (
+            <View style={{ borderWidth: 1, borderColor: '#BFDBFE', borderRadius: 10, padding: 12, marginBottom: 8 }}>
+              <Text style={{ color: '#1E3A8A', fontWeight: '700' }}>Level air mencapai 90%</Text>
+              <Text style={{ color: '#4B5563', fontSize: 12, marginTop: 4 }}>
+                Konfirmasi akan dikirim ke administrator dan hanya berhasil jika server memverifikasi sensor 90%.
+              </Text>
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={!telemetryOnline || confirmingFull}
+                onPress={() => {
+                  setConfirmingFull(true);
+                  setActionError(null);
+                  const pendingReminder = notifications.find(
+                    (item) => item.type === 'TECHNICIAN_REMINDER' &&
+                      ['NEW', 'READ'].includes(item.status),
+                  );
+                  void confirmTankFull(pendingReminder?.reminderId ?? pendingReminder?.id)
+                    .then(({ pushFailed }) => setNotice(
+                      pushFailed
+                        ? 'Konfirmasi tersimpan, tetapi push ke administrator gagal. Status tersedia di web saat tersambung.'
+                        : 'Konfirmasi toren penuh berhasil dikirim ke administrator.',
+                    ))
+                    .catch((error: unknown) => setActionError(errorMessage(error)))
+                    .finally(() => setConfirmingFull(false));
+                }}
+                style={{
+                  backgroundColor: telemetryOnline ? '#0369A1' : '#9CA3AF',
+                  paddingHorizontal: 14,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  alignItems: 'center',
+                  marginTop: 10,
+                }}
+              >
+                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>
+                  {confirmingFull ? 'Mengirim konfirmasi...' : 'Konfirmasi toren penuh'}
+                </Text>
+              </TouchableOpacity>
+              {!telemetryOnline && (
+                <Text style={{ color: '#B45309', fontSize: 12, marginTop: 6 }}>
+                  Hubungkan perangkat ke internet untuk mengirim konfirmasi.
+                </Text>
+              )}
+            </View>
+          )}
+          {!telemetryOnline && recentTelemetry.length > 0 && (
+            <View style={{ borderWidth: 1, borderColor: '#E5E7EB', borderRadius: 10, padding: 12 }}>
+              <Text style={{ color: '#111827', fontWeight: '700' }}>Riwayat telemetry tersimpan</Text>
+              <Text style={{ color: '#6B7280', fontSize: 12, marginTop: 3 }}>
+                Data lokal Firestore tetap dapat dilihat saat koneksi terputus dan akan diperbarui saat tersambung.
+              </Text>
+              {recentTelemetry.slice(0, 5).map((item) => (
+                <Text key={item.id} style={{ color: '#374151', fontSize: 12, marginTop: 6 }}>
+                  {new Date(item.timestamp).toLocaleString('id-ID')} · Level {item.sensor90Percent ? '90%' : item.sensor20Percent ? '20%' : '<20%'} · Pompa {item.pumpStatusRead}
+                </Text>
+              ))}
+            </View>
+          )}
+        </View>
+        )}
+      <NotificationContext.Provider value={{ isManager, notifications }}>
+        {children}
+      </NotificationContext.Provider>
     </View>
   );
 };

@@ -2,8 +2,10 @@ import { PermissionsAndroid, Platform } from 'react-native';
 import {
   AuthorizationStatus,
   getMessaging,
+  getInitialNotification as getInitialRemoteNotification,
   getToken,
   onMessage as subscribeToForegroundMessage,
+  onNotificationOpenedApp,
   onTokenRefresh,
   requestPermission,
 } from '@react-native-firebase/messaging';
@@ -18,11 +20,26 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from '@react-native-firebase/firestore';
 import { getFunctions, httpsCallable } from '@react-native-firebase/functions';
-import type { AlarmSettings, NotificationSeverity, NotificationStatus, UserNotification } from './NotificationTypes';
+import type {
+  AlarmSettings,
+  NotificationSeverity,
+  NotificationStatus,
+  TankReminder,
+  TechnicianOption,
+  UserNotification,
+} from './NotificationTypes';
 
-export type { AlarmSettings, NotificationSeverity, NotificationStatus, UserNotification } from './NotificationTypes';
+export type {
+  AlarmSettings,
+  NotificationSeverity,
+  NotificationStatus,
+  TankReminder,
+  TechnicianOption,
+  UserNotification,
+} from './NotificationTypes';
 
 const FUNCTIONS_REGION = 'asia-southeast1';
 const db = getFirestore();
@@ -45,20 +62,39 @@ function mapNotification(id: string, data: Record<string, unknown>): UserNotific
     title: typeof data.title === 'string' ? data.title : 'Notifikasi Smart Water Tank',
     body: typeof data.body === 'string' ? data.body : '',
     status: data.status as NotificationStatus,
+    actorUid: typeof data.actorUid === 'string' ? data.actorUid : undefined,
+    reminderId: typeof data.reminderId === 'string' ? data.reminderId : undefined,
     createdAt: toDate(data.createdAt),
     resolvedAt: toDate(data.resolvedAt),
+  };
+}
+
+function mapReminder(id: string, data: Record<string, unknown>): TankReminder {
+  return {
+    id,
+    targetUid: typeof data.targetUid === 'string' ? data.targetUid : '',
+    createdByUid: typeof data.createdByUid === 'string' ? data.createdByUid : '',
+    body: typeof data.body === 'string' ? data.body : '',
+    status: data.status === 'CONFIRMED' ? 'CONFIRMED' : 'PENDING',
+    createdAt: toDate(data.createdAt),
+    confirmedAt: toDate(data.confirmedAt),
+    confirmedByUid: typeof data.confirmedByUid === 'string' ? data.confirmedByUid : null,
   };
 }
 
 export function subscribeToMembership(
   uid: string,
   tankId: string,
-  onData: (isMember: boolean) => void,
+  onData: (isMember: boolean, isManager: boolean) => void,
   onError: (error: Error) => void,
 ): () => void {
   return onSnapshot(
     doc(db, 'tank_members', tankId, 'members', uid),
-    (snapshot) => onData(snapshot.exists() && snapshot.data()?.active === true),
+    (snapshot) => {
+      const data = snapshot.data();
+      const isMember = snapshot.exists() && data?.active === true;
+      onData(isMember, isMember && data?.isManager === true);
+    },
     onError,
   );
 }
@@ -126,6 +162,59 @@ export async function sendTestNotification(): Promise<number> {
   return typeof data.deviceCount === 'number' ? data.deviceCount : 0;
 }
 
+export async function listTechnicians(): Promise<TechnicianOption[]> {
+  const call = httpsCallable(getFunctions(undefined, FUNCTIONS_REGION), 'listTechnicians');
+  const result = await call({});
+  const data = result.data as { technicians?: unknown };
+  if (!Array.isArray(data.technicians)) {
+    throw new Error('Daftar teknisi dari server tidak valid.');
+  }
+  return data.technicians.filter((value): value is TechnicianOption => {
+    if (typeof value !== 'object' || value === null) return false;
+    const item = value as Record<string, unknown>;
+    return typeof item.uid === 'string' && typeof item.name === 'string';
+  });
+}
+
+export async function sendTechnicianReminder(
+  technicianUid: string,
+  message: string,
+): Promise<{ deviceCount: number; pushFailed: boolean }> {
+  const call = httpsCallable(getFunctions(undefined, FUNCTIONS_REGION), 'sendTechnicianReminder');
+  const result = await call({ technicianUid, message });
+  const data = result.data as { deviceCount?: unknown; pushFailed?: unknown };
+  return {
+    deviceCount: typeof data.deviceCount === 'number' ? data.deviceCount : 0,
+    pushFailed: data.pushFailed === true,
+  };
+}
+
+export async function confirmTankFull(reminderId?: string): Promise<{ pushFailed: boolean }> {
+  const call = httpsCallable(getFunctions(undefined, FUNCTIONS_REGION), 'confirmTankFull');
+  const result = await call(reminderId ? { reminderId } : {});
+  const data = result.data as { pushFailureCount?: unknown };
+  return { pushFailed: typeof data.pushFailureCount === 'number' && data.pushFailureCount > 0 };
+}
+
+export function subscribeToReminders(
+  tankId: string,
+  onData: (reminders: TankReminder[]) => void,
+  onError: (error: Error) => void,
+): () => void {
+  const reminders = query(
+    collection(db, 'tank_reminders'),
+    where('tankId', '==', tankId),
+    orderBy('createdAt', 'desc'),
+    limit(30),
+  );
+  return onSnapshot(
+    reminders,
+    (snapshot) => onData(snapshot.docs.map((item) =>
+      mapReminder(item.id, item.data() as Record<string, unknown>))),
+    onError,
+  );
+}
+
 export async function registerForPushNotifications(uid: string): Promise<void> {
   if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
     const permission = await PermissionsAndroid.request(
@@ -166,6 +255,26 @@ export function listenForForegroundPush(
       message.notification?.body ?? 'Ada pembaruan alarm toren.',
     );
   });
+}
+
+export function listenForNotificationOpen(
+  callback: (title: string, body: string) => void,
+): () => void {
+  return onNotificationOpenedApp(messagingInstance, (message) => {
+    callback(
+      message.notification?.title ?? 'Notifikasi Smart Water Tank',
+      message.notification?.body ?? 'Ada pembaruan alarm toren.',
+    );
+  });
+}
+
+export async function getInitialOpenedNotification(): Promise<{ title: string; body: string } | null> {
+  const message = await getInitialRemoteNotification(messagingInstance);
+  if (!message) return null;
+  return {
+    title: message.notification?.title ?? 'Notifikasi Smart Water Tank',
+    body: message.notification?.body ?? 'Ada pembaruan alarm toren.',
+  };
 }
 
 export function listenForTokenRefresh(uid: string): () => void {

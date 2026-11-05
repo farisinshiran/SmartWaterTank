@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import {
   FieldValue,
   Timestamp,
@@ -9,6 +11,7 @@ import {
 import { getMessaging, type MulticastMessage } from 'firebase-admin/messaging';
 import { setGlobalOptions } from 'firebase-functions/v2';
 import { onDocumentCreated, onDocumentUpdated } from 'firebase-functions/v2/firestore';
+import { defineSecret } from 'firebase-functions/params';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 
@@ -16,10 +19,19 @@ initializeApp();
 setGlobalOptions({ region: 'asia-southeast1', maxInstances: 10 });
 
 const db = getFirestore();
+const OLAGON_API_KEY = defineSecret('OLAGON_API_KEY');
+const OLAGON_ANTHROPIC_URL = 'https://gateway.olagon.site/anthropic/v1/messages';
+const OLAGON_OPENAI_URL = 'https://gateway.olagon.site/v1/chat/completions';
+const AI_MAX_MESSAGES = 40;
+const AI_MAX_CONTENT_LENGTH = 8000;
+const AI_MAX_TOTAL_CONTENT_LENGTH = 24000;
+const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const AI_RATE_LIMIT_MAX_REQUESTS = 20;
 const LOW_LEVEL_DURATION_MS = 2 * 60 * 1000;
 const SENSOR_TIMEOUT_MS = 5 * 60 * 1000;
 const CRITICAL_REPEAT_MS = 15 * 60 * 1000;
 const TEST_COOLDOWN_MS = 60 * 1000;
+const CONFIRMATION_FRESHNESS_MS = 2 * 60 * 1000;
 const DEFAULT_TANK_ID = 'toren-gedung-a-01';
 
 type IncidentType = 'LOW_LEVEL' | 'OVERFLOW' | 'SENSOR_OFFLINE';
@@ -93,6 +105,37 @@ async function getRecipients(tankId: string, type: IncidentType): Promise<string
     .map((member) => member.id);
 }
 
+async function getActiveManagers(tankId: string): Promise<string[]> {
+  const members = await db
+    .collection('tank_members')
+    .doc(tankId)
+    .collection('members')
+    .where('active', '==', true)
+    .where('isManager', '==', true)
+    .get();
+  return members.docs.map((member) => member.id);
+}
+
+async function requireTankMember(uid: string): Promise<FirebaseFirestore.DocumentSnapshot> {
+  const membership = await db.collection('tank_members')
+    .doc(DEFAULT_TANK_ID)
+    .collection('members')
+    .doc(uid)
+    .get();
+  if (!membership.exists || membership.get('active') !== true) {
+    throw new HttpsError('permission-denied', 'Akun bukan anggota toren ini.');
+  }
+  return membership;
+}
+
+async function requireManager(uid: string): Promise<FirebaseFirestore.DocumentSnapshot> {
+  const membership = await requireTankMember(uid);
+  if (membership.get('isManager') !== true) {
+    throw new HttpsError('permission-denied', 'Hanya administrator yang dapat melakukan tindakan ini.');
+  }
+  return membership;
+}
+
 async function sendPushToUser(
   uid: string,
   title: string,
@@ -124,7 +167,17 @@ async function sendPushToUser(
       data,
       android: {
         priority: 'high',
-        notification: { priority: 'high' },
+        notification: {
+          channelId: 'water_tank_alerts',
+          defaultVibrateTimings: true,
+          priority: 'high',
+          sound: 'default',
+        },
+      },
+      apns: {
+        payload: {
+          aps: { sound: 'default' },
+        },
       },
       webpush: {
         headers: { Urgency: 'high' },
@@ -635,3 +688,364 @@ export const sendTestNotification = onCall(async (request) => {
   );
   return { notificationId: notificationRef.id, deviceCount };
 });
+
+export const listTechnicians = onCall(async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) throw new HttpsError('unauthenticated', 'Masuk terlebih dahulu.');
+  await requireManager(uid);
+
+  const members = await db.collection('tank_members')
+    .doc(DEFAULT_TANK_ID)
+    .collection('members')
+    .where('active', '==', true)
+    .get();
+  const technicians = members.docs.filter((member) => member.get('isManager') !== true);
+  const results = await Promise.all(technicians.map(async (member) => {
+    const account = await getAuth().getUser(member.id);
+    return {
+      uid: member.id,
+      name: account.displayName || account.email || `Teknisi ${member.id.slice(0, 8)}`,
+    };
+  }));
+  return { technicians: results };
+});
+
+export const sendTechnicianReminder = onCall(async (request) => {
+  const managerUid = request.auth?.uid;
+  if (!managerUid) throw new HttpsError('unauthenticated', 'Masuk terlebih dahulu.');
+  await requireManager(managerUid);
+
+  const technicianUid = request.data?.technicianUid;
+  const message = request.data?.message;
+  if (
+    typeof technicianUid !== 'string' ||
+    technicianUid.length === 0 ||
+    technicianUid.length > 128 ||
+    typeof message !== 'string' ||
+    message.trim().length === 0 ||
+    message.trim().length > 500
+  ) {
+    throw new HttpsError('invalid-argument', 'Pilih teknisi dan isi pesan maksimal 500 karakter.');
+  }
+
+  const technician = await requireTankMember(technicianUid);
+  if (technician.get('isManager') === true) {
+    throw new HttpsError('invalid-argument', 'Penerima reminder harus merupakan teknisi.');
+  }
+
+  const reminderRef = db.collection('tank_reminders').doc();
+  const reminderId = reminderRef.id;
+  const notificationRef = notificationPath(technicianUid, reminderId);
+  const title = 'Reminder dari administrator';
+  const body = message.trim();
+  const batch = db.batch();
+  batch.create(reminderRef, {
+    tankId: DEFAULT_TANK_ID,
+    targetUid: technicianUid,
+    createdByUid: managerUid,
+    body,
+    status: 'PENDING',
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  batch.create(notificationRef, {
+    incidentId: reminderId,
+    reminderId,
+    tankId: DEFAULT_TANK_ID,
+    type: 'TECHNICIAN_REMINDER',
+    severity: 'INFO',
+    title,
+    body,
+    status: 'NEW',
+    active: false,
+    actorUid: managerUid,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  await batch.commit();
+
+  let deviceCount = 0;
+  let pushFailed = false;
+  try {
+    deviceCount = await sendPushToUser(technicianUid, title, body, {
+      notificationId: reminderId,
+      reminderId,
+      tankId: DEFAULT_TANK_ID,
+      type: 'TECHNICIAN_REMINDER',
+      severity: 'INFO',
+    });
+  } catch (error) {
+    pushFailed = true;
+    console.error('Reminder saved but push delivery failed', { reminderId, error });
+  }
+  return { reminderId, deviceCount, pushFailed };
+});
+
+export const confirmTankFull = onCall(async (request) => {
+  const technicianUid = request.auth?.uid;
+  if (!technicianUid) throw new HttpsError('unauthenticated', 'Masuk terlebih dahulu.');
+  const membership = await requireTankMember(technicianUid);
+  if (membership.get('isManager') === true) {
+    throw new HttpsError('permission-denied', 'Konfirmasi ini hanya tersedia untuk teknisi.');
+  }
+
+  const rawReminderId = request.data?.reminderId;
+  if (
+    rawReminderId !== undefined &&
+    (typeof rawReminderId !== 'string' || rawReminderId.length === 0 || rawReminderId.length > 150)
+  ) {
+    throw new HttpsError('invalid-argument', 'ID reminder tidak valid.');
+  }
+  const reminderId = typeof rawReminderId === 'string' ? rawReminderId : undefined;
+  const managers = await getActiveManagers(DEFAULT_TANK_ID);
+  if (managers.length === 0) {
+    throw new HttpsError('failed-precondition', 'Belum ada administrator aktif untuk menerima konfirmasi.');
+  }
+
+  const stateRef = db.collection('alarm_states').doc(DEFAULT_TANK_ID);
+  const reminderRef = reminderId ? db.collection('tank_reminders').doc(reminderId) : null;
+  const confirmation = await db.runTransaction(async (transaction) => {
+    const state = await transaction.get(stateRef);
+    const reminder = reminderRef ? await transaction.get(reminderRef) : null;
+
+    if (state.get('sensor90Percent') !== true) {
+      throw new HttpsError('failed-precondition', 'Konfirmasi hanya dapat dikirim saat level air mencapai 90%.');
+    }
+    const lastTelemetryAt = state.get('lastTelemetryAt');
+    if (
+      !isTimestamp(lastTelemetryAt) ||
+      Date.now() - lastTelemetryAt.toMillis() > CONFIRMATION_FRESHNESS_MS
+    ) {
+      throw new HttpsError('failed-precondition', 'Data sensor sudah terlalu lama; tunggu telemetry terbaru sebelum mengonfirmasi.');
+    }
+    const activeIncidentId = state.get('overflowIncidentId');
+    if (typeof activeIncidentId !== 'string' || activeIncidentId.length === 0) {
+      throw new HttpsError('failed-precondition', 'Belum ada status level 90% yang tervalidasi.');
+    }
+    const confirmationRef = db.collection('tank_confirmations')
+      .doc(`${activeIncidentId}_${technicianUid}`);
+    const previousConfirmation = await transaction.get(confirmationRef);
+    const ownNotificationRef = notificationPath(technicianUid, activeIncidentId);
+    const ownNotification = await transaction.get(ownNotificationRef);
+    if (reminder && (
+      !reminder.exists ||
+      reminder.get('targetUid') !== technicianUid ||
+      reminder.get('tankId') !== DEFAULT_TANK_ID ||
+      reminder.get('status') !== 'PENDING'
+    )) {
+      throw new HttpsError('failed-precondition', 'Reminder tidak ditemukan atau sudah dikonfirmasi.');
+    }
+    if (previousConfirmation.exists) {
+      throw new HttpsError('already-exists', 'Konfirmasi level 90% sudah pernah dikirim.');
+    }
+
+    const createdAt = FieldValue.serverTimestamp();
+    transaction.create(confirmationRef, {
+      tankId: DEFAULT_TANK_ID,
+      technicianUid,
+      incidentId: activeIncidentId,
+      ...(reminderId ? { reminderId } : {}),
+      createdAt,
+    });
+    if (reminderRef) {
+      transaction.update(reminderRef, {
+        status: 'CONFIRMED',
+        confirmedByUid: technicianUid,
+        confirmedAt: createdAt,
+      });
+    }
+    if (
+      ownNotification.exists &&
+      ['NEW', 'READ'].includes(String(ownNotification.get('status')))
+    ) {
+      transaction.update(ownNotificationRef, {
+        status: 'ACKNOWLEDGED',
+        acknowledgedAt: createdAt,
+      });
+    }
+
+    const notificationId = `confirmation-${createHash('sha256')
+      .update(`${activeIncidentId}_${technicianUid}`)
+      .digest('hex')}`;
+    for (const managerUid of managers) {
+      transaction.create(notificationPath(managerUid, notificationId), {
+        incidentId: notificationId,
+        ...(reminderId ? { reminderId } : {}),
+        tankId: DEFAULT_TANK_ID,
+        type: 'TECHNICIAN_CONFIRMATION',
+        severity: 'INFO',
+        title: 'Konfirmasi level air 90%',
+        body: `Teknisi ${technicianUid} mengonfirmasi toren telah mencapai 90%.`,
+        status: 'NEW',
+        active: false,
+        actorUid: technicianUid,
+        createdAt,
+      });
+    }
+    return {
+      incidentId: activeIncidentId,
+      notificationId,
+    };
+  });
+
+  const deliveries = await Promise.allSettled(managers.map((managerUid) =>
+    sendPushToUser(
+      managerUid,
+      'Konfirmasi level air 90%',
+      `Teknisi ${technicianUid} mengonfirmasi toren telah mencapai 90%.`,
+      {
+        notificationId: confirmation.notificationId,
+        tankId: DEFAULT_TANK_ID,
+        type: 'TECHNICIAN_CONFIRMATION',
+        severity: 'INFO',
+      },
+    ),
+  ));
+  const pushFailureCount = deliveries.filter((delivery) => delivery.status === 'rejected').length;
+  if (pushFailureCount > 0) {
+    console.error('Confirmation saved but some push deliveries failed', {
+      incidentId: confirmation.incidentId,
+      pushFailureCount,
+    });
+  }
+  return { confirmed: true, incidentId: confirmation.incidentId, pushFailureCount };
+});
+
+interface AiMessage {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+}
+
+const AI_ROLES = new Set(['user', 'assistant', 'system']);
+
+function isAiMessage(value: unknown): value is AiMessage {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.role === 'string' &&
+    AI_ROLES.has(candidate.role) &&
+    typeof candidate.content === 'string' &&
+    candidate.content.length > 0 &&
+    candidate.content.length <= AI_MAX_CONTENT_LENGTH
+  );
+}
+
+async function enforceAiRateLimit(uid: string): Promise<void> {
+  const windowRef = db.collection('ai_rate_limits').doc(uid);
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(windowRef);
+    const now = Date.now();
+    const windowStart = snapshot.get('windowStart');
+    const count = snapshot.get('count');
+
+    if (typeof windowStart !== 'number' || now - windowStart > AI_RATE_LIMIT_WINDOW_MS) {
+      transaction.set(windowRef, { windowStart: now, count: 1 });
+      return;
+    }
+    if (typeof count !== 'number' || count + 1 > AI_RATE_LIMIT_MAX_REQUESTS) {
+      throw new HttpsError('resource-exhausted', 'Terlalu banyak permintaan. Coba lagi sebentar lagi.');
+    }
+    transaction.set(windowRef, { windowStart, count: count + 1 });
+  });
+}
+
+export const askOlagonAgent = onCall(
+  { secrets: [OLAGON_API_KEY] },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) throw new HttpsError('unauthenticated', 'Masuk terlebih dahulu untuk memakai asisten AI.');
+
+    const membership = await db.collection('tank_members')
+      .doc(DEFAULT_TANK_ID)
+      .collection('members')
+      .doc(uid)
+      .get();
+    if (!membership.exists || membership.get('active') !== true) {
+      throw new HttpsError('permission-denied', 'Akun bukan anggota toren ini.');
+    }
+
+    const rawMessages = request.data?.messages;
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+      throw new HttpsError('invalid-argument', 'Pesan tidak boleh kosong.');
+    }
+    if (rawMessages.length > AI_MAX_MESSAGES) {
+      throw new HttpsError('invalid-argument', 'Terlalu banyak pesan dalam satu permintaan.');
+    }
+    if (!rawMessages.every(isAiMessage)) {
+      throw new HttpsError('invalid-argument', 'Format pesan tidak valid.');
+    }
+    const messages = rawMessages as AiMessage[];
+    if (
+      !messages.some((message) => message.role === 'user') ||
+      messages.reduce((total, message) => total + message.content.length, 0) >
+        AI_MAX_TOTAL_CONTENT_LENGTH
+    ) {
+      throw new HttpsError('invalid-argument', 'Isi percakapan tidak valid atau terlalu panjang.');
+    }
+
+    const provider = request.data?.provider;
+    if (provider !== 'anthropic' && provider !== 'openai') {
+      throw new HttpsError('invalid-argument', 'Provider AI tidak valid.');
+    }
+    const defaultModel = provider === 'anthropic' ? 'claude-3-5-sonnet' : 'gpt-5.5';
+    const model = request.data?.model ?? defaultModel;
+    const allowedModels =
+      provider === 'anthropic'
+        ? ['claude-3-5-sonnet']
+        : ['gpt-5.5', 'gemini-2.5-flash'];
+    if (typeof model !== 'string' || !allowedModels.includes(model)) {
+      throw new HttpsError('invalid-argument', 'Model AI tidak diizinkan.');
+    }
+
+    await enforceAiRateLimit(uid);
+
+    const apiKey = OLAGON_API_KEY.value();
+    if (!apiKey) {
+      throw new HttpsError('failed-precondition', 'Kunci gateway AI belum dikonfigurasi di server.');
+    }
+
+    const isAnthropic = provider === 'anthropic';
+    const endpoint = isAnthropic ? OLAGON_ANTHROPIC_URL : OLAGON_OPENAI_URL;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (isAnthropic) {
+      headers['x-api-key'] = apiKey;
+    } else {
+      headers['Authorization'] = `Bearer ${apiKey}`;
+    }
+
+    const body: Record<string, unknown> = { model };
+    if (isAnthropic) {
+      const systemMessage = messages.find((m) => m.role === 'system')?.content;
+      body.messages = messages
+        .filter((m) => m.role !== 'system')
+        .map((m) => ({ role: m.role, content: m.content }));
+      body.max_tokens = 1024;
+      if (systemMessage) body.system = systemMessage;
+    } else {
+      body.messages = messages.map((m) => ({ role: m.role, content: m.content }));
+    }
+
+    let gatewayResponse: Response;
+    try {
+      gatewayResponse = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new HttpsError('unavailable', 'Tidak dapat terhubung ke gateway AI.');
+    }
+
+    if (!gatewayResponse.ok) {
+      throw new HttpsError(
+        'internal',
+        `Gateway AI menolak permintaan (${gatewayResponse.status}).`,
+      );
+    }
+
+    const data = await gatewayResponse.json();
+    const text = isAnthropic ? data?.content?.[0]?.text : data?.choices?.[0]?.message?.content;
+    if (typeof text !== 'string' || text.length === 0) {
+      throw new HttpsError('internal', 'Respons gateway AI tidak dapat dibaca.');
+    }
+    return { text };
+  },
+);

@@ -90,11 +90,14 @@ export function onForegroundMessage(
 }
 
 /**
- * Handle background message (must be registered in App.tsx)
+ * Register custom processing for background messages.
+ * Notification payloads are displayed by the OS; this handler must not display a duplicate.
  */
 export function setBackgroundMessageHandler(): void {
   registerBackgroundMessageHandler(messagingInstance, async (remoteMessage) => {
-    console.log('Background message:', remoteMessage);
+    if (!remoteMessage.notification) {
+      console.log('Background data message received:', remoteMessage.messageId);
+    }
   });
 }
 

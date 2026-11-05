@@ -1,13 +1,19 @@
+﻿/**
+ * Service Worker untuk notifikasi push.
+ *
+ * Konfigurasi Firebase tidak lagi ditulis langsung di file ini. Nilai diambil
+ * dari `/firebase-config.js` yang di-generate saat build dari environment
+ * variables, sehingga tidak ada API key yang hardcoded di repository.
+ */
 importScripts('https://www.gstatic.com/firebasejs/13.0.0/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/13.0.0/firebase-messaging-compat.js');
+importScripts('/firebase-config.js');
 
-firebase.initializeApp({
-  apiKey: 'AIzaSyCJ_Aq79fLcwGCgtZLBd-wcrKCwUpzCcHM',
-  authDomain: 'smart-water-tank-e49d6.firebaseapp.com',
-  projectId: 'smart-water-tank-e49d6',
-  messagingSenderId: '1093326028578',
-  appId: '1:1093326028578:web:3e14241e31690859662f7b',
-});
+if (typeof self.__FIREBASE_CONFIG__ === 'undefined') {
+  throw new Error('Konfigurasi Firebase belum dimuat. Pastikan FIREBASE_API_KEY diset saat build.');
+}
+
+firebase.initializeApp(self.__FIREBASE_CONFIG__);
 
 const messaging = firebase.messaging();
 

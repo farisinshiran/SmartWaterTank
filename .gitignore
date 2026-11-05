@@ -42,6 +42,23 @@ node_modules/
 npm-debug.log
 yarn-error.log
 
+# Environment variables (berisi API key, tidak boleh di-commit)
+.env
+.env.*
+!.env.example
+
+# Build output web (bundle berisi konfigurasi Firebase)
+dist/
+
+# Android / Firebase app config (berisi API key)
+android/app/google-services.json
+android/app/google-services.json.*
+ios/GoogleService-Info.plist
+
+# Firebase service account (server-side credentials)
+serviceAccountKey*.json
+*-firebase-adminsdk-*.json
+
 # fastlane
 #
 # It is recommended to not store the screenshots in the git repo. Instead, use fastlane to re-generate the

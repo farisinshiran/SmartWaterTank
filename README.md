@@ -165,6 +165,14 @@ menerima field `sensor20Percent`.
   peringatan level rendah dan potensi meluap pada in-app serta semua perangkat
   push yang telah mengaktifkan izin. Sensor terputus hanya dikirim kepada anggota
   dengan `isManager=true`.
+- Manager (`isManager=true`) dapat memilih teknisi aktif dan mengirim reminder
+  melalui Cloud Function. Teknisi dapat mengonfirmasi level 90%; server
+  memvalidasi status sensor sebelum menyimpan konfirmasi dan mengirim push ke
+  semua manager aktif. Inbox manager juga menampilkan status reminder.
+- Android/iOS mempertahankan cache Firestore lokal untuk menampilkan telemetry
+  yang pernah dimuat saat offline. Firestore menyinkronkan riwayat kembali saat
+  koneksi pulih. Push tidak dapat diterima ketika perangkat benar-benar offline;
+  FCM dapat mengantrekan pengiriman sampai perangkat online lagi.
 - Peringatan Kritis diulang tiap 15 menit per anggota sampai anggota tersebut
   mengakui notifikasi. Saat kondisi pulih, statusnya diselesaikan otomatis.
 - Alarm tetap dievaluasi dan dicatat saat dinonaktifkan; tidak ada push sampai
@@ -187,6 +195,10 @@ Hosting Web, Firestore Rules, dan Firestore indexes sudah dideploy ke project
 `smart-water-tank-e49d6`. Dokumen `alarm_settings`, dokumen keanggotaan, dan
 Cloud Functions belum diprovision/dideploy. Cloud Functions ditahan karena
 project masih menggunakan paket Spark.
+
+Lihat [panduan keamanan API key](docs/FIREBASE_KEY_SECURITY.md) untuk
+konfigurasi `.env`, rotasi key Firebase yang terekspos, dan setup secret AI
+server-side.
 
 1. Aktifkan provider Email/Password melalui Firebase Console → Authentication
    → Sign-in method. Provider Auth tidak dideploy oleh `firebase.json`.
@@ -220,25 +232,41 @@ project masih menggunakan paket Spark.
    peringatan 20% dan 90%. Akun baru tidak dapat membaca data atau menerima
    alarm sebelum ditambahkan sebagai anggota.
 
-3. Untuk Web Push, ambil public VAPID key dari Firebase Console → Project
-   Settings → Cloud Messaging → Web Push certificates dan isi
-   `WEB_PUSH_VAPID_KEY` di `src/config/firebase.web.ts`. Hosting harus memakai
-   HTTPS. Tambahkan `smart-water-tank-e49d6.web.app` (dan domain custom jika
-   dipakai) pada Firebase Console → Authentication → Settings → Authorized
-   domains. Jangan menaruh private key di aplikasi.
+3. Untuk konfigurasi Web, salin `.env.example` menjadi `.env`, lalu isi
+   konfigurasi Firebase Web dan public VAPID key dari Firebase Console →
+   Project Settings → Cloud Messaging → Web Push certificates. `.env` tidak
+   di-commit. Nilai Firebase Web dan VAPID key tetap dapat dilihat pengguna di
+   bundle browser; jangan menaruh credential privat di sana. Hosting harus
+   memakai HTTPS. Tambahkan `smart-water-tank-e49d6.web.app` (dan domain custom
+   jika dipakai) pada Firebase Console → Authentication → Settings →
+   Authorized domains.
 
-4. Firestore Rules dan indexes sudah dideploy. Setelah project beralih ke Blaze
-   dan backend server-side alarm siap, deploy Cloud Functions:
+4. Firestore Rules dan indexes sudah pernah dideploy. Rules dan index lokal
+   sekarang mencakup pembacaan reminder untuk manager serta tipe notifikasi
+   reminder/konfirmasi; deploy Rules, indexes, dan Cloud Functions bersama-sama
+   setelah project beralih ke Blaze:
 
    ```sh
-   firebase deploy --only functions --project smart-water-tank-e49d6
+   firebase deploy --only firestore:rules,firestore:indexes,functions --project smart-water-tank-e49d6
    ```
 
    Cloud Functions memakai region `asia-southeast1`; scheduler memeriksa sensor
    dan pengulangan alarm tiap menit. Scheduled Functions/Cloud Scheduler
    memerlukan project Firebase dengan billing Blaze. Project Spark tidak dapat
-   men-deploy Cloud Functions ini. Blaze adalah pay-as-you-go; pantau pemakaian
-   dan biaya project.
+   men-deploy fungsi alarm, `listTechnicians`, `sendTechnicianReminder`, dan
+   `confirmTankFull`. Blaze adalah pay-as-you-go; pantau pemakaian dan biaya
+   project.
+
+   Sebelum menggunakan asisten AI, simpan credential Olagon sebagai Firebase
+   Secret (jangan menaruhnya di `.env` atau aplikasi klien), lalu deploy:
+
+   ```sh
+   firebase functions:secrets:set OLAGON_API_KEY
+   firebase deploy --only functions --project smart-water-tank-e49d6
+   ```
+
+   Asisten AI memerlukan pengguna yang sudah login dan terdaftar sebagai
+   anggota toren aktif.
 
 5. Bangun ulang Web agar `firebase-messaging-sw.js` tersalin ke `dist`:
 
