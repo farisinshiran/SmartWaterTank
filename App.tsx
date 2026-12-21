@@ -107,7 +107,7 @@ function HistoryChart({ theme, logs }: { theme: Theme; logs: TelemetryLog[] }) {
     <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
       <View style={styles.cardHeaderRow}>
         <Text style={[styles.cardTitle, { color: theme.cardTitle }]}>Riwayat level air</Text>
-        <Text style={{ fontSize: 12, color: theme.muted }}>{logs.length} data terbaru</Text>
+        <Text style={{ fontSize: 12, color: theme.muted }}>{logs.length} data riwayat</Text>
       </View>
 
       {data.length > 0 ? (
@@ -172,36 +172,142 @@ function HistoryChart({ theme, logs }: { theme: Theme; logs: TelemetryLog[] }) {
   );
 }
 
-function TelemetryHistory({ theme, logs }: { theme: Theme; logs: TelemetryLog[] }) {
+
+function TelemetryHistory({
+  theme,
+  logs,
+}: {
+  theme: Theme;
+  logs: TelemetryLog[];
+}) {
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
+
+  // Urutkan salinan data agar array asli tidak berubah.
+  const sortedLogs = [...logs].sort((a, b) => {
+    return sortOrder === 'newest'
+      ? b.timestamp - a.timestamp
+      : a.timestamp - b.timestamp;
+  });
+
   return (
-    <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+    <View
+      style={[
+        styles.card,
+        {
+          backgroundColor: theme.card,
+          borderColor: theme.border,
+        },
+      ]}
+    >
       <View style={styles.cardHeaderRow}>
-        <Text style={[styles.cardTitle, { color: theme.cardTitle }]}>Riwayat telemetry</Text>
-        <Text style={{ color: theme.muted, fontSize: 12 }}>{logs.length} data terbaru</Text>
+        <Text style={[styles.cardTitle, { color: theme.cardTitle }]}>
+          Riwayat level air dan status pompa
+        </Text>
+        <Text style={{ color: theme.muted, fontSize: 12 }}>
+          {logs.length} data terbaru
+        </Text>
       </View>
-      {logs.length === 0 ? (
-        <Text style={{ color: theme.muted }}>Belum ada riwayat telemetry.</Text>
-      ) : logs.map((log) => {
-        const level = log.sensor90Percent
-          ? 90
-          : log.sensor20Percent
-            ? 20
-            : log.legacySensor50Percent
-              ? 50
-              : 10;
-        return (
-          <View key={log.id} style={styles.historyRow}>
-            <Text style={{ color: theme.muted, fontSize: 12 }}>
-              {new Date(log.timestamp).toLocaleString('id-ID')}
-            </Text>
-            <Text style={{ color: theme.text, fontSize: 13 }}>Level {level}%</Text>
-            <Text style={{ color: theme.text, fontSize: 13 }}>Pompa {log.pumpStatusRead}</Text>
-          </View>
-        );
-      })}
+
+      {/* Tombol pengurutan */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          marginBottom: 12,
+          flexWrap: 'wrap',
+        }}
+      >
+        <Text style={{ color: theme.text, fontSize: 13 }}>
+          Urutkan:
+        </Text>
+
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityState={{ selected: sortOrder === 'newest' }}
+          onPress={() => setSortOrder('newest')}
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.header,
+            backgroundColor:
+              sortOrder === 'newest' ? theme.header : theme.card,
+          }}
+        >
+          <Text
+            style={{
+              color: sortOrder === 'newest' ? '#FFFFFF' : theme.text,
+              fontSize: 12,
+              fontWeight: '600',
+            }}
+          >
+            ↓ Terbaru
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityState={{ selected: sortOrder === 'oldest' }}
+          onPress={() => setSortOrder('oldest')}
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.header,
+            backgroundColor:
+              sortOrder === 'oldest' ? theme.header : theme.card,
+          }}
+        >
+          <Text
+            style={{
+              color: sortOrder === 'oldest' ? '#FFFFFF' : theme.text,
+              fontSize: 12,
+              fontWeight: '600',
+            }}
+          >
+            ↑ Terlama
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {sortedLogs.length === 0 ? (
+        <Text style={{ color: theme.muted }}>
+          Belum ada riwayat level air dan status pompa.
+        </Text>
+      ) : (
+        sortedLogs.map((log) => {
+          const level = log.sensor90Percent
+            ? 90
+            : log.sensor20Percent
+              ? 20
+              : log.legacySensor50Percent
+                ? 50
+                : 10;
+
+          return (
+            <View key={log.id} style={styles.historyRow}>
+              <Text style={{ color: theme.muted, fontSize: 12 }}>
+                {new Date(log.timestamp).toLocaleString('id-ID')}
+              </Text>
+
+              <Text style={{ color: theme.text, fontSize: 13 }}>
+                Level {level}%
+              </Text>
+
+              <Text style={{ color: theme.text, fontSize: 13 }}>
+                Pompa {log.pumpStatusRead}
+              </Text>
+            </View>
+          );
+        })
+      )}
     </View>
   );
 }
+
 
 function TankCard({
   theme,
